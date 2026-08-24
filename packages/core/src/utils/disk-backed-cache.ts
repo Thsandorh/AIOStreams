@@ -122,10 +122,24 @@ export class DiskBackedCache<V> {
   private readonly indexPath: string;
   private readonly opts: DiskBackedCacheOptions<V>;
 
-  /** In-flight disk writes keyed by file key, so reads can await consistency. */
+  /**
+   * In-flight disk operations keyed by file key, so reads can await
+   * consistency. The promise is a tail: every later operation for a key is
+   * appended to it, rather than replacing it.
+   */
   private pendingWrites = new Map<string, Promise<void>>();
   /** Approximate bytes held by in-flight disk writes (serialized payloads). */
   private pendingWriteBytes = 0;
+  /** Number of serialized writes currently retained by the operation tails. */
+  private pendingWriteCount = 0;
+  /** Logical generation for each file key; incremented by every mutation. */
+  private keyGenerations = new Map<string, number>();
+  /** Removal generation currently represented by each pending rm operation. */
+  private pendingRemovals = new Map<string, number>();
+  /** Global barrier installed by clear(); later writes wait behind it. */
+  private clearTail: Promise<void> = Promise.resolve();
+  /** Invalidates an in-progress initial load when clear() is called early. */
+  private clearGeneration = 0;
   /** Serialises index persistence. */
   private indexFlush: Promise<void> = Promise.resolve();
   private indexDirty = false;
@@ -177,6 +191,7 @@ export class DiskBackedCache<V> {
   /** Load the persisted index, then reconcile index ↔ files (drop orphans). */
   private async load(): Promise<void> {
     if (!this.diskEnabled()) return;
+    const loadGeneration = this.clearGeneration;
     try {
       await fs.mkdir(this.dir, { recursive: true });
       let entries: Array<[string, DiskEntry]> = [];
@@ -187,22 +202,33 @@ export class DiskBackedCache<V> {
       } catch {
         // No index yet — first run or it was removed.
       }
-      // Index → drop entries whose file is missing.
-      const present = new Set(await fs.readdir(this.dir).catch(() => []));
-      for (const [fileKey, entry] of entries) {
-        if (present.has(fileKey) && typeof entry?.size === 'number') {
-          this.disk.set(fileKey, entry);
-          this.diskBytes += entry.size;
+      // Index → drop entries whose file is missing. If clear() was called
+      // while the initial load was waiting on I/O, its newer logical state
+      // must win and the stale index must not be reintroduced here.
+      if (this.clearGeneration === loadGeneration) {
+        const present = new Set(await fs.readdir(this.dir).catch(() => []));
+        if (this.clearGeneration !== loadGeneration) return;
+        for (const [fileKey, entry] of entries) {
+          if (present.has(fileKey) && typeof entry?.size === 'number') {
+            this.disk.set(fileKey, entry);
+            this.diskBytes += entry.size;
+          }
         }
-      }
-      // Files → delete any not referenced by the index (StremThru cleanOrphaned).
-      for (const fileKey of present) {
-        if (!this.disk.has(fileKey)) {
-          await fs.rm(this.filePath(fileKey), { force: true }).catch(() => {});
+        // Files → delete any not referenced by the index (StremThru cleanOrphaned).
+        for (const fileKey of present) {
+          if (this.clearGeneration !== loadGeneration) return;
+          if (!this.disk.has(fileKey)) {
+            await fs
+              .rm(this.filePath(fileKey), { force: true })
+              .catch(() => {});
+            if (this.clearGeneration !== loadGeneration) return;
+          }
         }
+        // The index may have shrunk; trim to budget.
+        // load() is the ready barrier for normal operations. Removal of an
+        // over-budget entry must therefore not wait on ready itself.
+        this.evictDisk(false);
       }
-      // The index may have shrunk; trim to budget.
-      this.evictDisk();
       logger.debug(
         {
           name: this.opts.name,
@@ -241,37 +267,54 @@ export class DiskBackedCache<V> {
 
   /** L1 → L2 lookup; promotes disk hits back into memory. */
   async getAsync(key: string): Promise<V | undefined> {
-    const hot = this.peek(key);
-    if (hot !== undefined) {
-      this.hits++;
-      return hot;
-    }
     if (!this.diskEnabled()) {
+      const hot = this.peek(key);
+      if (hot !== undefined) {
+        this.hits++;
+        return hot;
+      }
       this.misses++;
       return undefined;
     }
     await this.ready.catch(() => {});
     const fileKey = this.fileKey(key);
+    // A clear can be pending without a disk entry, and a write can be queued
+    // behind an earlier same-key write. Wait until both the global barrier and
+    // the latest keyed tail are stable before consulting either tier.
+    await this.awaitLatest(fileKey);
+    const hot = this.peek(key);
+    if (hot !== undefined) {
+      this.hits++;
+      return hot;
+    }
     if (!this.disk.has(fileKey)) {
       this.misses++;
       return undefined;
     }
-    // Ensure any in-flight write for this key has settled before reading.
-    const pending = this.pendingWrites.get(fileKey);
-    if (pending) await pending.catch(() => {});
+    const generation = this.keyGenerations.get(fileKey);
     try {
       const buf = await fs.readFile(this.filePath(fileKey));
       const value = this.opts.deserialize(buf);
+      // A delete/eviction/clear may have started while readFile was pending.
+      // Do not let that older read promote an entry back into the index.
+      if (
+        this.keyGenerations.get(fileKey) !== generation ||
+        !this.disk.has(fileKey)
+      ) {
+        return this.getAsync(key);
+      }
+      const indexedSize =
+        this.disk.get(fileKey)?.size ?? this.opts.sizeOf(value);
       this.hits++;
       this.diskHits++;
       // Refresh disk recency + promote to L1.
       this.disk.delete(fileKey);
-      this.disk.set(fileKey, { size: buf.length });
+      this.disk.set(fileKey, { size: indexedSize });
       this.addToMem(key, value, this.opts.sizeOf(value));
       return value;
     } catch {
       // File vanished or is corrupt — drop the index entry.
-      this.dropDisk(fileKey);
+      await this.dropDisk(fileKey);
       this.misses++;
       return undefined;
     }
@@ -297,8 +340,21 @@ export class DiskBackedCache<V> {
     const fitsDisk = this.diskEnabled() && size <= this.opts.maxDiskBytes;
     if (!fitsMem && !fitsDisk) return; // larger than every budget
 
-    if (fitsMem && !opts?.skipMem) this.addToMem(key, value, size);
+    if (fitsMem && !opts?.skipMem) {
+      this.addToMem(key, value, size);
+    } else if (opts?.skipMem) {
+      // A recycled value must not leave an older same-key object resident in
+      // L1 while getAsync is waiting for the new disk write.
+      this.removeFromMem(key);
+    }
     if (fitsDisk && !opts?.skipDisk) this.persistToDisk(key, value, size);
+  }
+
+  private removeFromMem(key: string): void {
+    const existing = this.mem.get(key);
+    if (!existing) return;
+    this.mem.delete(key);
+    this.memBytes -= existing.size;
   }
 
   private addToMem(key: string, value: V, size: number): void {
@@ -347,15 +403,120 @@ export class DiskBackedCache<V> {
     }
   }
 
+  /**
+   * Wait for the current clear barrier and the latest operation for a key.
+   * Re-checking identities closes the small window where an operation queues
+   * another tail while the caller is resuming from an await.
+   */
+  private async awaitLatest(fileKey: string): Promise<void> {
+    for (;;) {
+      const clear = this.clearTail;
+      await clear.catch(() => {});
+      const pending = this.pendingWrites.get(fileKey);
+      if (pending) await pending.catch(() => {});
+      if (
+        clear === this.clearTail &&
+        pending === this.pendingWrites.get(fileKey)
+      ) {
+        return;
+      }
+    }
+  }
+
+  private nextGeneration(fileKey: string): number {
+    const generation = (this.keyGenerations.get(fileKey) ?? 0) + 1;
+    this.keyGenerations.set(fileKey, generation);
+    return generation;
+  }
+
+  private isCurrentGeneration(fileKey: string, generation: number): boolean {
+    return this.keyGenerations.get(fileKey) === generation;
+  }
+
+  /**
+   * Append one disk operation to a file-key tail. Tails always settle, even
+   * when the underlying filesystem operation fails, so flush/close cannot
+   * strand a later operation or a pooled write buffer.
+   */
+  private enqueueDiskOperation(
+    fileKey: string,
+    operation: () => Promise<void>,
+    opts?: { waitForReady?: boolean }
+  ): Promise<void> {
+    const waits: Promise<unknown>[] = [this.clearTail];
+    const previous = this.pendingWrites.get(fileKey);
+    if (previous) waits.push(previous);
+    if (opts?.waitForReady) waits.push(this.ready.catch(() => {}));
+
+    const current = Promise.allSettled(waits)
+      .then(operation)
+      .catch((err) => {
+        logger.debug(
+          { name: this.opts.name, err: (err as Error).message },
+          'disk cache operation failed'
+        );
+      });
+    this.pendingWrites.set(fileKey, current);
+    void current.then(
+      () => {
+        if (this.pendingWrites.get(fileKey) === current) {
+          this.pendingWrites.delete(fileKey);
+        }
+        if (
+          !this.pendingWrites.has(fileKey) &&
+          !this.pendingRemovals.has(fileKey)
+        ) {
+          this.keyGenerations.delete(fileKey);
+        }
+      },
+      () => {
+        // current is expected to settle, but keep cleanup defensive if the
+        // implementation above is changed later.
+        if (this.pendingWrites.get(fileKey) === current) {
+          this.pendingWrites.delete(fileKey);
+        }
+        if (
+          !this.pendingWrites.has(fileKey) &&
+          !this.pendingRemovals.has(fileKey)
+        ) {
+          this.keyGenerations.delete(fileKey);
+        }
+      }
+    );
+    return current;
+  }
+
   /** Update the disk index synchronously; write the file in the background. */
   private persistToDisk(key: string, value: V, size: number): void {
     if (
-      this.pendingWrites.size >= DiskBackedCache.MAX_PENDING_WRITES ||
-      this.pendingWriteBytes >= DiskBackedCache.MAX_PENDING_WRITE_BYTES
+      this.pendingWriteCount >= DiskBackedCache.MAX_PENDING_WRITES ||
+      this.pendingWriteBytes + size > DiskBackedCache.MAX_PENDING_WRITE_BYTES
     ) {
       return; // saturated — skip this persist rather than queue it
     }
+
+    // Zero-alloc path: serialize SYNCHRONOUSLY into a pooled slot (capturing a
+    // transient/pooled `value` body before it can be reused), then write the
+    // slot's bytes and recycle it. Falls back to the allocating `serialize` when
+    // the codec doesn't provide the into-form.
+    const into = this.opts.serializeInto;
+    const sizer = this.opts.serializedSize;
+    let slot: Buffer | undefined;
+    let payload: Buffer;
+    try {
+      if (into && sizer) {
+        slot = this.acquireWriteBuf(sizer(value));
+        payload = slot.subarray(0, into(value, slot));
+      } else {
+        payload = this.opts.serialize(value);
+      }
+    } catch (err) {
+      if (slot) this.releaseWriteBuf(slot);
+      throw err;
+    }
+
     const fileKey = this.fileKey(key);
+    const generation = this.nextGeneration(fileKey);
     const existing = this.disk.get(fileKey);
     if (existing) {
       this.diskBytes -= existing.size;
@@ -367,29 +528,31 @@ export class DiskBackedCache<V> {
     this.evictDisk();
     this.scheduleIndexFlush();
 
-    // Zero-alloc path: serialize SYNCHRONOUSLY into a pooled slot (capturing a
-    // transient/pooled `value` body before it can be reused), then write the
-    // slot's bytes and recycle it. Falls back to the allocating `serialize` when
-    // the codec doesn't provide the into-form.
-    const into = this.opts.serializeInto;
-    const sizer = this.opts.serializedSize;
-    let slot: Buffer | undefined;
-    let payload: Buffer;
-    if (into && sizer) {
-      slot = this.acquireWriteBuf(sizer(value));
-      payload = slot.subarray(0, into(value, slot));
-    } else {
-      payload = this.opts.serialize(value);
-    }
-
-    let write: Promise<void>;
     this.pendingWriteBytes += size;
+    this.pendingWriteCount++;
     const run = async (): Promise<void> => {
       try {
+        // set() is intentionally non-blocking, but a write issued before the
+        // initial index load must not race load's reconciliation or mkdir.
+        await this.ready.catch(() => {});
+        await fs.mkdir(this.dir, { recursive: true });
         await fs.writeFile(this.filePath(fileKey), payload);
       } catch (err) {
-        // Roll back the index entry on write failure.
-        this.dropDisk(fileKey);
+        // Only the current logical write may remove the index entry. A newer
+        // set/delete/eviction has already established the desired state and
+        // its operation tail will perform the corresponding filesystem step.
+        if (this.isCurrentGeneration(fileKey, generation)) {
+          const current = this.disk.get(fileKey);
+          if (current) {
+            this.disk.delete(fileKey);
+            this.diskBytes -= current.size;
+            this.indexDirty = true;
+            this.scheduleIndexFlush();
+          }
+          // This rm is inside the failed write's operation. Later operations
+          // for this key wait for it, so it cannot delete a later reinsert.
+          await fs.rm(this.filePath(fileKey), { force: true }).catch(() => {});
+        }
         logger.debug(
           { name: this.opts.name, err: (err as Error).message },
           'disk cache write failed'
@@ -397,32 +560,64 @@ export class DiskBackedCache<V> {
       } finally {
         if (slot) this.releaseWriteBuf(slot);
         this.pendingWriteBytes -= size;
-        if (this.pendingWrites.get(fileKey) === write) {
-          this.pendingWrites.delete(fileKey);
-        }
+        this.pendingWriteCount--;
       }
     };
-    write = run();
-    this.pendingWrites.set(fileKey, write);
+    this.enqueueDiskOperation(fileKey, run, { waitForReady: true });
   }
 
   /** Evict least-recently-used disk entries until within budget. */
-  private evictDisk(): void {
+  private evictDisk(waitForReady = true): void {
     while (this.diskBytes > this.opts.maxDiskBytes && this.disk.size > 0) {
       const oldest = this.disk.keys().next().value as string | undefined;
       if (oldest === undefined) break;
-      this.dropDisk(oldest);
+      this.dropDisk(oldest, waitForReady);
     }
   }
 
-  private dropDisk(fileKey: string): void {
+  private dropDisk(fileKey: string, waitForReady = true): Promise<void> {
     const entry = this.disk.get(fileKey);
-    if (!entry) return;
-    this.disk.delete(fileKey);
-    this.diskBytes -= entry.size;
-    this.indexDirty = true;
-    this.scheduleIndexFlush();
-    fs.rm(this.filePath(fileKey), { force: true }).catch(() => {});
+    if (entry) {
+      this.disk.delete(fileKey);
+      this.diskBytes -= entry.size;
+      this.indexDirty = true;
+      this.scheduleIndexFlush();
+    }
+    const generation = this.nextGeneration(fileKey);
+
+    // Coalesce only repeated removals with no intervening logical operation.
+    // A reinsert increments the generation, so a later delete/eviction must
+    // enqueue a new rm behind that reinsert rather than reusing the old rm.
+    const priorRemoval = this.pendingRemovals.get(fileKey);
+    if (priorRemoval !== undefined && generation === priorRemoval + 1) {
+      return this.pendingWrites.get(fileKey) ?? Promise.resolve();
+    }
+    const hasDiskWork =
+      this.diskEnabled() ||
+      entry !== undefined ||
+      this.pendingWrites.has(fileKey);
+    if (!hasDiskWork) {
+      this.keyGenerations.delete(fileKey);
+      return Promise.resolve();
+    }
+
+    this.pendingRemovals.set(fileKey, generation);
+    const removal = this.enqueueDiskOperation(
+      fileKey,
+      async () => {
+        await fs.rm(this.filePath(fileKey), { force: true }).catch(() => {});
+      },
+      { waitForReady }
+    );
+    void removal.then(() => {
+      if (this.pendingRemovals.get(fileKey) === generation) {
+        this.pendingRemovals.delete(fileKey);
+      }
+      if (!this.pendingWrites.has(fileKey)) {
+        this.keyGenerations.delete(fileKey);
+      }
+    });
+    return removal;
   }
 
   stats(): DiskBackedCacheStats {
@@ -448,24 +643,77 @@ export class DiskBackedCache<V> {
       removed = true;
     }
     const fileKey = this.fileKey(key);
-    if (this.disk.has(fileKey)) {
-      this.dropDisk(fileKey);
+    if (
+      this.disk.has(fileKey) ||
+      this.pendingWrites.has(fileKey) ||
+      this.pendingRemovals.has(fileKey)
+    ) {
+      await this.dropDisk(fileKey);
       removed = true;
     }
     return removed;
   }
 
-  async clear(): Promise<void> {
+  clear(): Promise<void> {
+    // Capture and clear synchronously so a set issued immediately after
+    // clear() is unambiguously newer, even if the initial index load is still
+    // waiting on filesystem I/O.
+    const priorTails = [...this.pendingWrites.values()];
+    const priorClear = this.clearTail;
+    const priorIndexFlush = this.indexFlush;
+    const keys = new Set([...this.disk.keys(), ...this.pendingWrites.keys()]);
+    this.clearGeneration++;
+    for (const fileKey of keys) this.nextGeneration(fileKey);
     this.mem.clear();
     this.memBytes = 0;
     this.disk.clear();
     this.diskBytes = 0;
     this.indexDirty = true;
-    if (this.diskEnabled()) {
-      await fs.rm(this.dir, { recursive: true, force: true }).catch(() => {});
-      await fs.mkdir(this.dir, { recursive: true }).catch(() => {});
-      await fs.rm(this.indexPath, { force: true }).catch(() => {});
-    }
+
+    const diskWasEnabled = this.diskEnabled();
+    const clearOperation = Promise.allSettled([
+      this.ready.catch(() => {}),
+      priorClear,
+      priorIndexFlush,
+      ...priorTails,
+    ])
+      .then(async () => {
+        if (diskWasEnabled || priorTails.length > 0) {
+          await fs
+            .rm(this.dir, { recursive: true, force: true })
+            .catch(() => {});
+          if (diskWasEnabled) {
+            await fs.mkdir(this.dir, { recursive: true }).catch(() => {});
+          }
+        }
+        // The index can outlive a previous enabled configuration even when
+        // this instance is currently memory-only; clear must not leave that
+        // restart record available to a later resize back to disk.
+        await fs.rm(this.indexPath, { force: true }).catch(() => {});
+        // A set issued after clear() installed its own map entry while this
+        // operation was draining. Keep that state dirty for the next index
+        // flush; otherwise clear would erase its restart record.
+        this.indexDirty = this.disk.size > 0;
+        for (const fileKey of keys) {
+          if (
+            !this.pendingWrites.has(fileKey) &&
+            !this.pendingRemovals.has(fileKey)
+          ) {
+            this.keyGenerations.delete(fileKey);
+          }
+        }
+      })
+      .catch((err) => {
+        logger.debug(
+          { name: this.opts.name, err: (err as Error).message },
+          'disk cache clear failed'
+        );
+      });
+    this.clearTail = clearOperation;
+    // Index flushes issued while clear is pending must run after the physical
+    // directory reset, never before it.
+    this.indexFlush = clearOperation;
+    return clearOperation;
   }
 
   /** Adjust budgets (e.g. after a settings change) and evict to fit. */
@@ -502,6 +750,7 @@ export class DiskBackedCache<V> {
 
   /** Persist the disk index. Coalesces concurrent callers. */
   async flushIndex(): Promise<void> {
+    await this.ready.catch(() => {});
     if (!this.diskEnabled() || !this.indexDirty) return;
     this.indexFlush = this.indexFlush.then(async () => {
       if (!this.indexDirty) return;
@@ -526,8 +775,18 @@ export class DiskBackedCache<V> {
    */
   async flush(): Promise<void> {
     await this.ready.catch(() => {});
-    await Promise.allSettled([...this.pendingWrites.values()]);
+    await this.awaitLatestForAll();
     await this.flushIndex();
+  }
+
+  private async awaitLatestForAll(): Promise<void> {
+    for (;;) {
+      await this.clearTail.catch(() => {});
+      const pending = [...this.pendingWrites.values()];
+      if (pending.length === 0) return;
+      await Promise.allSettled(pending);
+      if (this.pendingWrites.size === 0) return;
+    }
   }
 
   /** Drain in-flight writes, persist the index, and stop accepting writes. */

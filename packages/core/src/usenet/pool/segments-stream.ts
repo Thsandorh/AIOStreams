@@ -1,5 +1,5 @@
 import { createLogger } from '../../logging/logger.js';
-import { MultiProviderPool } from './multi-provider-pool.js';
+import type { MultiProviderPool } from './multi-provider-pool.js';
 import { OrderedParallelStream } from './ordered-parallel-stream.js';
 import { CommandPriority, NzbSegmentRef } from '../types.js';
 import type { HoleDecision, HoleKind } from '../holes.js';
@@ -101,28 +101,42 @@ export class SegmentsStream extends OrderedParallelStream {
     // zero-fills immediately, with no fetch or failover round-trip. Only
     // confirmed 430s are persisted, hence the fixed kind.
     if (this.knownHoles?.has(idx) && this.padTask(idx, 'missing')) return;
-    // Slots are acquired lazily via the provider (never for cache hits) and
-    // idempotently across failover retries. Slot size is bounded by
-    // `segment.bytes`, an upper bound on the decoded size; when that is
-    // absent or under-declared, `decodeArticle` falls back to an owned
-    // buffer.
+    // Fetch through the pool's shared coordinator so concurrent playbacks of
+    // the same article join one network/cache flight. The shared body's arena
+    // pin is valid only until release(), so copy it synchronously into this
+    // stream's independently-recycled slot before completing the task.
     let slot: Buffer | undefined;
     this.pool
-      .fetchSegmentInto(
+      .fetchSegmentShared(
         segment,
         this.nzbHash,
         this.abortController.signal,
-        this.priority,
-        () =>
-          (slot ??= this.slots.acquire(
-            idx,
-            Math.max(1 << 20, segment.bytes ?? 0)
-          ))
+        this.priority
       )
-      .then((data) => {
-        // Release the slot if the fetch resolved with an owned body instead.
-        if (slot && data.body.buffer !== slot.buffer) this.slots.release(idx);
-        this.completeTask(idx, data.body);
+      .then((shared) => {
+        try {
+          // A destroy/end may race with the delivery microtask. Do not acquire
+          // a slot after this stream has detached, but always release the pin.
+          if (this.abortController.signal.aborted) return;
+
+          const source = shared.data.body;
+          slot = this.slots.acquire(idx, Math.max(1 << 20, segment.bytes ?? 0));
+          let body: Buffer;
+          if (slot.length >= source.length) {
+            source.copy(slot, 0);
+            body = slot.subarray(0, source.length);
+          } else {
+            // A malformed/under-declared NZB may decode beyond its advertised
+            // article size. Keep correctness with an owned copy rather than
+            // retaining the shared arena view past release().
+            this.slots.release(idx);
+            slot = undefined;
+            body = Buffer.from(source);
+          }
+          this.completeTask(idx, body);
+        } finally {
+          shared.release();
+        }
       })
       .catch((err) => {
         if (slot) this.slots.release(idx);
